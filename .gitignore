@@ -1,0 +1,17 @@
+.venv*/
+venv/
+.vscode/
+build/
+dist/
+dist_release*/
+release/
+Output/
+__pycache__/
+*.pyc
+*.pyo
+*.deb
+*.exe
+*.zip
+*.log
+config.yaml
+.DS_Store

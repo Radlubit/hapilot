@@ -1,0 +1,164 @@
+name: Build and Release HAPilot (Windows + Ubuntu + HA)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y
+          }
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path dist_release_win | Out-Null
+          $files = Get-ChildItem -Path release -Filter "HAPilot-Client-Setup-*.exe" -File
+          if (-not $files) { throw "Установщик .exe не найден в release/" }
+          $files | Copy-Item -Destination dist_release_win -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hapilot-client-windows
+          path: dist_release_win/*.exe
+
+  build-ubuntu:
+    name: Build Ubuntu (.deb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            dpkg-dev fakeroot rsync patchelf binutils \
+            python3-venv python3-pip \
+            libgl1 libegl1 libxkbcommon0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Build Ubuntu package
+        run: |
+          chmod +x scripts/build_linux.sh
+          bash scripts/build_linux.sh
+          mkdir -p dist_release_ubuntu
+          cp -f release/hapilot-client_*_amd64.deb dist_release_ubuntu/
+
+      - name: Upload Ubuntu artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hapilot-client-ubuntu
+          path: dist_release_ubuntu/*.deb
+
+  build-ha-integration:
+    name: Package HAPilot Server (.zip)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Pack custom_components/hapilot
+        run: |
+          set -euo pipefail
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          mkdir -p dist_release_ha
+          zip -r "dist_release_ha/hapilot-server-ha-v${VERSION}.zip" \
+            custom_components/hapilot \
+            -x "*/__pycache__/*" "*.pyc" "*.pyo"
+
+      - name: Upload HA integration artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hapilot-server-ha
+          path: dist_release_ha/*.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-ubuntu, build-ha-integration]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Extract notes from CHANGELOG.md
+        id: changelog
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          tag = os.environ.get("GITHUB_REF_NAME", "").strip()
+          ver = tag.lstrip("vV")
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+
+          if changelog.is_file() and ver:
+              text = changelog.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^##\s+\[?v?{re.escape(ver)}\]?[^\n]*\n(.*?)(?=^##\s+|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              m = pattern.search(text)
+              if m:
+                  notes = m.group(1).strip()
+
+          pathlib.Path("release_notes.md").write_text(
+              (notes + "\n") if notes else "", encoding="utf-8"
+          )
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  f.write(f"found={'true' if notes else 'false'}\n")
+          PY
+
+      - name: Publish Release (from CHANGELOG.md)
+        if: steps.changelog.outputs.found == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
+          body_path: release_notes.md
+          generate_release_notes: false
+
+      - name: Publish Release (auto notes fallback)
+        if: steps.changelog.outputs.found != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
+          generate_release_notes: true

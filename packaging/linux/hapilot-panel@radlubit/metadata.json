@@ -1,0 +1,6 @@
+{
+  "uuid": "hapilot-panel@radlubit",
+  "name": "HAPilot Panel Button",
+  "description": "Кнопка Home Assistant в верхней панели: ЛКМ — окно, ПКМ — меню управления",
+  "shell-version": ["46", "47", "48", "49", "50"]
+}

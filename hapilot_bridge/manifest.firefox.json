@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "HAPilot Bridge — Browser Mic/Cam",
+  "version": "1.0.0",
+  "description": "Передаёт в локальный HAPilot домены вкладок, использующих микрофон или камеру.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "bridge@hapilot.radlubit.local",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "permissions": ["tabs"],
+  "host_permissions": ["http://127.0.0.1:47821/*"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

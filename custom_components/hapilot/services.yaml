@@ -1,0 +1,74 @@
+notify:
+  name: Отправить уведомление на ПК
+  description: Отправляет уведомление на один ПК (по slug) или на все сразу, с опциональными интерактивными кнопками.
+  fields:
+    target:
+      name: Получатель (slug ПК или all)
+      required: true
+      default: "all"
+      example: "ideapad"
+      selector:
+        text:
+    title:
+      name: Заголовок
+      default: "Home Assistant"
+      selector:
+        text:
+    message:
+      name: Сообщение
+      required: true
+      selector:
+        text:
+          multiline: true
+    url:
+      name: Ссылка при клике (если не заданы кнопки)
+      example: "/lovelace/0"
+      selector:
+        text:
+    tag:
+      name: Метка уведомления (передаётся обратно в событие)
+      example: "doorbell"
+      selector:
+        text:
+    actions:
+      name: Интерактивные кнопки (список объектов action / title / url)
+      example: '[{"action": "light_off", "title": "Выключить свет"}]'
+      selector:
+        object:
+    sound:
+      name: Звуковой сигнал
+      default: true
+      selector:
+        boolean:
+    urgency:
+      name: Важность
+      default: "normal"
+      selector:
+        select:
+          options:
+            - low
+            - normal
+            - critical
+
+open_url:
+  name: Открыть ссылку на ПК
+  description: Открывает веб-ссылку в браузере или путь панели Home Assistant на выбранном ПК.
+  fields:
+    target:
+      name: Получатель (slug ПК или all)
+      required: true
+      default: "all"
+      example: "ideapad"
+      selector:
+        text:
+    url:
+      name: Ссылка (https://... или /lovelace/...)
+      required: true
+      example: "https://www.youtube.com"
+      selector:
+        text:
+    in_panel:
+      name: Открыть внутри окна HAPilot
+      default: false
+      selector:
+        boolean:

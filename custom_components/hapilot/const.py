@@ -1,0 +1,6 @@
+DOMAIN = "hapilot"
+CONF_PREFIX = "topic_prefix"
+DEFAULT_PREFIX = "hapilot"
+SIGNAL_NEW_DEVICE = f"{DOMAIN}_new_device"
+SIGNAL_DEVICE_UPDATE = f"{DOMAIN}_device_update"
+EVENT_NOTIFICATION_ACTION = f"{DOMAIN}_notification_action"
