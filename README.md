@@ -176,7 +176,12 @@ data:
 2. Добавьте описание изменений для новой версии в верх файла `CHANGELOG.md`.
 3. Запустите публикацию одной командой (или `Ctrl+Shift+B` в VS Code):
    ```bash
+   # Ubuntu / Linux:
    ./scripts/release.sh
    ```
+   ```powershell
+   # Windows:
+   .\scripts\release.ps1
+   ```
 
-Скрипт проверит `CHANGELOG.md`, синхронизирует версию во всех манифестах (`custom_components/hapilot/manifest.json`, `hapilot_bridge/manifest*.json`), проверит синтаксис Python, отправит коммит и тег `vX.Y.Z` на GitHub — после этого GitHub Actions соберёт и опубликует полный релиз.
+Скрипт проверит `CHANGELOG.md`, синхронизирует версию во всех манифестах (`custom_components/hapilot/manifest.json`, `hapilot_bridge/manifest*.json`), проверит синтаксис Python, отправит коммит и тег `vX.Y.Z` на GitHub — после этого GitHub Actions соберёт, подпишет расширение Firefox и опубликует полный релиз.
