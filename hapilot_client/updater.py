@@ -693,6 +693,8 @@ def launch_installer_and_restart(
 def _launch_windows_updater(installer: Path, old_pid: int) -> tuple[bool, str]:
     update_dir = _get_update_dir()
     script_path = update_dir / "apply_update.ps1"
+    log_path = update_dir / "update.log"
+    inno_log_path = update_dir / "inno_setup.log"
 
     if getattr(sys, "frozen", False):
         app_exe = str(Path(sys.executable).resolve())
@@ -707,59 +709,211 @@ def _launch_windows_updater(installer: Path, old_pid: int) -> tuple[bool, str]:
     ps_script = r"""param(
     [int]$OldPid,
     [string]$Installer,
-    [string]$AppExe
+    [string]$AppExe,
+    [string]$LogPath,
+    [string]$InnoLogPath
 )
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Continue"
 
-for ($i = 0; $i -lt 40; $i++) {
-    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 500
-}
-if (Get-Process -Id $OldPid -ErrorAction SilentlyContinue) {
-    Stop-Process -Id $OldPid -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 800
+function Write-Log([string]$Msg) {
+    $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    Add-Content -LiteralPath $LogPath -Value "[$ts] $Msg" -Encoding UTF8 -ErrorAction SilentlyContinue
 }
 
-$argsList = @(
-    "/VERYSILENT",
-    "/SUPPRESSMSGBOXES",
-    "/NORESTART",
-    "/CLOSEAPPLICATIONS",
-    "/FORCECLOSEAPPLICATIONS"
-)
-$proc = Start-Process -FilePath $Installer -ArgumentList $argsList -Wait -PassThru
-if ($proc -and $proc.ExitCode -eq 0) {
-    Remove-Item -LiteralPath $Installer -Force -ErrorAction SilentlyContinue
+Set-Content -LiteralPath $LogPath -Value "" -Encoding UTF8 -ErrorAction SilentlyContinue
+Write-Log "Updater started. OldPid=$OldPid Installer=$Installer AppExe=$AppExe"
+
+$hasForms = $false
+try {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing -ErrorAction Stop
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    $hasForms = $true
+} catch {
+    Write-Log "WinForms unavailable: $_"
 }
 
-$candidates = @(
-    $AppExe,
-    (Join-Path $env:LOCALAPPDATA "Programs\HAPilot\HAPilot.exe"),
-    (Join-Path $env:ProgramFiles "HAPilot\HAPilot.exe"),
-    (Join-Path ${env:ProgramFiles(x86)} "HAPilot\HAPilot.exe")
-) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+$form = $null
+$lblStep = $null
+$lblSub = $null
+$pb = $null
 
-$target = $candidates | Select-Object -First 1
-if ($target) {
-    Start-Process -FilePath $target -ArgumentList "--show"
+function Pump-UI {
+    if ($hasForms -and $form -and -not $form.IsDisposed) {
+        [System.Windows.Forms.Application]::DoEvents()
+    }
 }
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+
+function Set-Stage([string]$StepText, [string]$SubText, [int]$Percent) {
+    Write-Log "STAGE [$Percent%]: $StepText | $SubText"
+    if ($hasForms -and $form -and -not $form.IsDisposed) {
+        $lblStep.Text = $StepText
+        $lblSub.Text = $SubText
+        if ($Percent -lt 0) {
+            $pb.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
+        } else {
+            $pb.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+            $pb.Value = [Math]::Max(0, [Math]::Min(100, $Percent))
+        }
+        Pump-UI
+    }
+}
+
+if ($hasForms) {
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = "HAPilot Client — Обновление"
+    $form.Size = New-Object System.Drawing.Size(470, 170)
+    $form.StartPosition = "CenterScreen"
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ControlBox = $false
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+
+    $lblStep = New-Object System.Windows.Forms.Label
+    $lblStep.Location = New-Object System.Drawing.Point(18, 16)
+    $lblStep.Size = New-Object System.Drawing.Size(420, 24)
+    $lblStep.Font = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+    $form.Controls.Add($lblStep)
+
+    $lblSub = New-Object System.Windows.Forms.Label
+    $lblSub.Location = New-Object System.Drawing.Point(18, 44)
+    $lblSub.Size = New-Object System.Drawing.Size(420, 32)
+    $lblSub.ForeColor = [System.Drawing.Color]::FromArgb(90, 90, 90)
+    $form.Controls.Add($lblSub)
+
+    $pb = New-Object System.Windows.Forms.ProgressBar
+    $pb.Location = New-Object System.Drawing.Point(18, 86)
+    $pb.Size = New-Object System.Drawing.Size(420, 22)
+    $pb.Minimum = 0
+    $pb.Maximum = 100
+    $form.Controls.Add($pb)
+
+    $form.Show()
+    Pump-UI
+}
+
+try {
+    Set-Stage "Шаг 1/3: Завершение HAPilot Client..." "Ожидание закрытия процесса (PID $OldPid)" 15
+    for ($i = 0; $i -lt 30; $i++) {
+        if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 300
+        Pump-UI
+    }
+    if (Get-Process -Id $OldPid -ErrorAction SilentlyContinue) {
+        Write-Log "Force stopping OldPid=$OldPid"
+        Stop-Process -Id $OldPid -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+        Pump-UI
+    }
+
+    $appDir = if ($AppExe) { Split-Path -Parent $AppExe } else { "" }
+    if ($appDir) {
+        foreach ($pname in @("HAPilot", "QtWebEngineProcess")) {
+            Get-Process -Name $pname -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    if ($_.Path -and $_.Path.StartsWith($appDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        Write-Log "Stopping leftover process $($_.Name) (PID $($_.Id))"
+                        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                    }
+                } catch {}
+            }
+        }
+        Start-Sleep -Milliseconds 400
+        Pump-UI
+    }
+
+    Set-Stage "Шаг 2/3: Установка и замена файлов..." "Выполняется установка обновления (см. окно установщика)" -1
+    $argsList = @(
+        "/SILENT",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
+        "/LOG=`"$InnoLogPath`""
+    )
+    Write-Log "Launching installer: $Installer $($argsList -join ' ')"
+    $proc = Start-Process -FilePath $Installer -ArgumentList $argsList -PassThru
+    while ($proc -and -not $proc.HasExited) {
+        Start-Sleep -Milliseconds 150
+        Pump-UI
+    }
+    $exitCode = if ($proc) { $proc.ExitCode } else { -1 }
+    Write-Log "Installer exited with code $exitCode"
+
+    $candidates = @(
+        $AppExe,
+        (Join-Path $env:LOCALAPPDATA "Programs\HAPilot\HAPilot.exe"),
+        (Join-Path $env:ProgramFiles "HAPilot\HAPilot.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "HAPilot\HAPilot.exe")
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+    $target = $candidates | Select-Object -First 1
+
+    if ($exitCode -eq 0) {
+        Remove-Item -LiteralPath $Installer -Force -ErrorAction SilentlyContinue
+        Set-Stage "Шаг 3/3: Изменения применены!" "Запуск обновлённого HAPilot Client..." 100
+        Start-Sleep -Milliseconds 600
+        Pump-UI
+        if ($target) {
+            Write-Log "Relaunching: $target --show"
+            Start-Process -FilePath $target -ArgumentList "--show"
+        } else {
+            Write-Log "Target HAPilot.exe not found after install!"
+            if ($hasForms) {
+                [System.Windows.Forms.MessageBox]::Show(
+                    "Обновление завершено, но не найден HAPilot.exe для автозапуска.`nЛог: $LogPath",
+                    "HAPilot Client",
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Warning
+                ) | Out-Null
+            }
+        }
+    } else {
+        Write-Log "Install failed with exit code $exitCode"
+        if ($hasForms) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Установка обновления не завершилась (код $exitCode).`nПодробности в логе: $LogPath",
+                "Ошибка обновления HAPilot Client",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+        }
+        if ($target) {
+            Start-Process -FilePath $target -ArgumentList "--show"
+        }
+    }
+} catch {
+    Write-Log "Unhandled updater exception: $_"
+    if ($hasForms) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Ошибка при обновлении: $_`nЛог: $LogPath",
+            "Ошибка обновления HAPilot Client",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+    }
+} finally {
+    if ($form -and -not $form.IsDisposed) {
+        $form.Close()
+        $form.Dispose()
+    }
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+}
 """
-    # UTF-8 с BOM обязателен для PowerShell 5.1 при кириллице в путях Windows
+    # UTF-8 с BOM обязателен для PowerShell 5.1 при кириллице в тексте и путях Windows
     script_path.write_text(ps_script, encoding="utf-8-sig")
 
+    ps_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    ps_bin = str(ps_exe) if ps_exe.is_file() else (shutil.which("powershell.exe") or "powershell.exe")
+
+    # ВАЖНО: не передавать DETACHED_PROCESS — с ним powershell.exe завершается сразу без выполнения скрипта.
     flags = (
-        getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     )
     try:
         subprocess.Popen(
             [
-                "powershell.exe",
+                ps_bin,
                 "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
@@ -770,6 +924,10 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
                 str(installer),
                 "-AppExe",
                 app_exe,
+                "-LogPath",
+                str(log_path),
+                "-InnoLogPath",
+                str(inno_log_path),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -780,7 +938,7 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     except Exception as exc:
         return False, f"Не удалось запустить установщик Windows: {exc}"
 
-    log.info("Запущен фоновый обновлятор Windows для %s", installer.name)
+    log.info("Запущен обновлятор Windows (%s), лог: %s", installer.name, log_path)
     return True, ""
 
 

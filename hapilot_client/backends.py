@@ -1700,12 +1700,17 @@ class WindowsBackend(_BaseTelemetryMixin):
             return False, True
 
     async def _diagnose_smtc(self) -> list[str]:
-        mgr = await self._get_smtc_manager()
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as Manager,
+        )
+
+        mgr = await Manager.request_async()
+        self._smtc_mgr = mgr
         sessions = list(mgr.get_sessions() or [])
         if not sessions:
             return [
                 "SMTC-сессии не обнаружены (0).",
-                "Если музыка/видео играют в браузере (Chrome/Яндекс/Edge), включите флаг #hardware-media-key-handling -> Enabled и перезапустите браузер.",
+                "Если музыка/видео играют в браузере (Chrome/Яндекс/Edge), включите флаг #hardware-media-key-handling -> Enabled и полностью перезапустите браузер (убедитесь, что в трее не остался фоновый процесс).",
                 "Если играет отдельный плеер (например, AIMP/PotPlayer/VLC), убедитесь, что в нём включена интеграция с системным медиаплеером (SMTC / Windows Media Keys) и он не запущен от имени администратора.",
             ]
         out: list[str] = [f"Обнаружено SMTC-сессий: {len(sessions)}"]
@@ -1726,6 +1731,63 @@ class WindowsBackend(_BaseTelemetryMixin):
             out.append(f"  {idx}. {app_id} | статус={st_name} | трек={title or '(нет метаданных)'}")
         return out
 
+    def _diagnose_wasapi_sessions(self) -> list[str]:
+        lines: list[str] = []
+        try:
+            from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+
+            self._ensure_com_mta()
+            sessions = AudioUtilities.GetAllSessions() or []
+            titles_by_pid: dict[int, str] = {}
+            try:
+                def _enum_cb(hwnd, _lp):
+                    if not self._user32.IsWindowVisible(hwnd):
+                        return True
+                    ln = self._user32.GetWindowTextLengthW(hwnd)
+                    if ln <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(ln + 1)
+                    self._user32.GetWindowTextW(hwnd, buf, ln + 1)
+                    pid = wintypes.DWORD(0)
+                    self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value and buf.value and pid.value not in titles_by_pid:
+                        titles_by_pid[pid.value] = buf.value[:90]
+                    return True
+
+                self._user32.EnumWindows(_WNDENUMPROC(_enum_cb), 0)
+            except Exception:
+                pass
+
+            rows: list[str] = []
+            for s in sessions:
+                proc = getattr(s, "Process", None)
+                if proc is None:
+                    continue
+                try:
+                    pname = proc.name()
+                    pid = int(proc.pid)
+                except Exception:
+                    continue
+                state = getattr(s, "State", None)
+                peak = 0.0
+                try:
+                    meter = s._ctl.QueryInterface(IAudioMeterInformation)
+                    peak = float(meter.GetPeakValue())
+                except Exception:
+                    pass
+                if state == 1 or peak > 0.001:
+                    title_hint = titles_by_pid.get(pid, "")
+                    extra = f" | окно={title_hint!r}" if title_hint else ""
+                    rows.append(f"  - {pname} (pid={pid}, state={state}, peak={peak:.3f}){extra}")
+            if rows:
+                lines.append(f"Активные WASAPI аудио-сессии ({len(rows)}):")
+                lines.extend(rows[:12])
+            else:
+                lines.append("Активных WASAPI аудио-сессий со звуком сейчас нет.")
+        except Exception as exc:
+            lines.append(f"[ERR] Диагностика WASAPI: {exc}")
+        return lines
+
     def get_media_diagnostics(self) -> str:
         lines = ["=== Медиаплеер (Windows SMTC и аудио) ==="]
         try:
@@ -1744,6 +1806,8 @@ class WindowsBackend(_BaseTelemetryMixin):
                 lines.extend(smtc_lines)
         except Exception as exc:
             lines.append(f"[ERR] Ошибка диагностики SMTC: {exc}")
+
+        lines.extend(self._diagnose_wasapi_sessions())
         return "\n".join(lines)
 
     def get_media(self, fetch_artwork: bool = True) -> dict | None:
