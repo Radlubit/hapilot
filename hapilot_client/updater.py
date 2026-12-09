@@ -1,19 +1,25 @@
-"""Проверка, скачивание и автоматическая установка обновлений HAPilot Client с GitHub Releases."""
+"""Проверка, скачивание, проверка целостности и диагностика обновлений HAPilot Client."""
 
 from __future__ import annotations
 
+import hashlib
+import html
 import json
 import logging
 import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -24,6 +30,11 @@ IS_WINDOWS = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
 
 ProgressCallback = Callable[[int, int], None]
+
+RELEASE_MIRROR_PREFIXES = (
+    "https://ghfast.top/",
+    "https://gh-proxy.com/",
+)
 
 
 @dataclass
@@ -38,11 +49,23 @@ class UpdateInfo:
     asset_size: int = 0
     can_auto_update: bool = False
     error: str = ""
+    source_used: str = ""
+    sha256: str = ""
+    sha256_url: str = ""
+    repo: str = ""
 
 
 def parse_version(ver: str) -> tuple[int, ...]:
     nums = re.findall(r"\d+", str(ver or ""))
     return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def _expected_asset_prefix_ext() -> tuple[str, str]:
+    if IS_WINDOWS:
+        return "hapilot-client-setup-", ".exe"
+    if IS_LINUX:
+        return "hapilot-client_", ".deb"
+    return "", ""
 
 
 def _select_platform_asset(assets: list[dict]) -> tuple[str, str, int]:
@@ -76,59 +99,179 @@ def _select_platform_asset(assets: list[dict]) -> tuple[str, str, int]:
     )
 
 
-def check_latest_release(
+def _find_sha256sums_url(assets: list[dict]) -> str:
+    for a in assets or []:
+        if not isinstance(a, dict):
+            continue
+        if str(a.get("name") or "").strip().upper() == "SHA256SUMS.TXT":
+            return str(a.get("browser_download_url") or "")
+    return ""
+
+
+def _inspect_proxy_state() -> dict:
+    """Собирает сведения о системном прокси и проверяет доступность локального порта прокси."""
+    proxies = urllib.request.getproxies() or {}
+    reg_enable = None
+    reg_server = ""
+    if IS_WINDOWS:
+        try:
+            import winreg
+
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as k:
+                try:
+                    reg_enable = int(winreg.QueryValueEx(k, "ProxyEnable")[0])
+                except OSError:
+                    reg_enable = None
+                try:
+                    reg_server = str(winreg.QueryValueEx(k, "ProxyServer")[0] or "")
+                except OSError:
+                    reg_server = ""
+        except Exception:
+            pass
+
+    proxy_urls = [v for k, v in proxies.items() if k in ("https", "http", "all") and v]
+    local_dead: list[str] = []
+    local_alive: list[str] = []
+    for raw in proxy_urls:
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"http://{raw}")
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if host in ("127.0.0.1", "localhost", "::1") and port:
+            try:
+                with socket.create_connection((host, port), timeout=0.35):
+                    local_alive.append(f"{host}:{port}")
+            except OSError:
+                local_dead.append(f"{host}:{port}")
+
+    return {
+        "proxies": proxies,
+        "has_proxy": bool(proxy_urls),
+        "reg_enable": reg_enable,
+        "reg_server": reg_server,
+        "local_alive": local_alive,
+        "local_dead": local_dead,
+    }
+
+
+def _get_opener_modes(proxy_state: dict | None = None) -> list[tuple[str, urllib.request.OpenerDirector]]:
+    """
+    Возвращает упорядоченный список транспортов:
+    если локальный системный прокси мёртв (WinError 10061), сначала идём напрямую.
+    """
+    st = proxy_state or _inspect_proxy_state()
+    direct = ("без прокси", urllib.request.build_opener(urllib.request.ProxyHandler({})))
+    if not st["has_proxy"]:
+        return [direct]
+    system = ("системный прокси", urllib.request.build_opener())
+    if st["local_dead"] and not st["local_alive"]:
+        return [direct, system]
+    return [system, direct]
+
+
+def _open_url_with_modes(
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    proxy_state: dict | None = None,
+):
+    modes = _get_opener_modes(proxy_state)
+    errors: list[str] = []
+    for mode_name, opener in modes:
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            resp = opener.open(req, timeout=timeout)
+            return resp, mode_name
+        except urllib.error.HTTPError as exc:
+            errors.append(f"{mode_name}: HTTP {exc.code}")
+            if exc.code in (404, 403):
+                raise
+        except Exception as exc:
+            errors.append(f"{mode_name}: {exc}")
+    raise RuntimeError("; ".join(errors))
+
+
+def _read_text_with_modes(
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    proxy_state: dict | None = None,
+) -> tuple[str, str, str]:
+    resp, mode_name = _open_url_with_modes(url, headers, timeout, proxy_state)
+    with resp:
+        final_url = resp.geturl()
+        body = resp.read().decode("utf-8", errors="ignore")
+    return body, final_url, mode_name
+
+
+def _parse_changelog_notes(changelog_text: str, ver: str) -> str:
+    if not changelog_text or not ver:
+        return ""
+    pattern = re.compile(
+        rf"^##\s+\[?v?{re.escape(ver)}\]?[^\n]*\n(.*?)(?=^##\s+|\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    m = pattern.search(changelog_text)
+    return m.group(1).strip() if m else ""
+
+
+def _parse_human_size(text: str) -> int:
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB)\b", text or "", re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {
+        "B": 1,
+        "KB": 1000,
+        "KIB": 1024,
+        "MB": 1000 * 1000,
+        "MIB": 1024 * 1024,
+        "GB": 1000 * 1000 * 1000,
+        "GIB": 1024 * 1024 * 1024,
+    }.get(unit, 1)
+    return int(val * mult)
+
+
+def _strip_html(raw: str) -> str:
+    txt = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.IGNORECASE)
+    txt = re.sub(r"</li>", "\n", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<li[^>]*>", "- ", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    txt = html.unescape(txt)
+    lines = [ln.rstrip() for ln in txt.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def _check_via_github_api(
     repo: str,
     current_version: str,
-    timeout: float = 8.0,
+    timeout: float,
+    proxy_state: dict,
 ) -> UpdateInfo:
-    """Запрашивает последний релиз репозитория на GitHub и сравнивает версии."""
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
-    req = urllib.request.Request(
+    raw, _, mode_name = _read_text_with_modes(
         api_url,
-        headers={
+        {
             "Accept": "application/vnd.github+json",
             "User-Agent": f"HAPilot/{current_version}",
         },
+        timeout,
+        proxy_state,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            msg = "На GitHub пока нет опубликованных релизов."
-        elif exc.code == 403:
-            msg = "Превышен лимит запросов GitHub API, попробуйте позже."
-        else:
-            msg = f"Ошибка GitHub API (HTTP {exc.code})."
-        return UpdateInfo(available=False, current_version=current_version, error=msg)
-    except Exception as exc:
-        return UpdateInfo(
-            available=False,
-            current_version=current_version,
-            error=f"Не удалось проверить обновления: {exc}",
-        )
-
+    data = json.loads(raw)
     tag = str(data.get("tag_name") or "").strip()
     latest_ver = tag.lstrip("vV")
-    html_url = str(
-        data.get("html_url") or f"https://github.com/{repo}/releases/latest"
-    )
+    html_url = str(data.get("html_url") or f"https://github.com/{repo}/releases/latest")
     notes = str(data.get("body") or "").strip()
-
     if not latest_ver:
-        return UpdateInfo(
-            available=False,
-            current_version=current_version,
-            release_url=html_url,
-            error="Не удалось определить номер версии релиза на GitHub.",
-        )
+        raise ValueError("пустой tag_name в ответе GitHub API")
 
-    available = parse_version(latest_ver) > parse_version(current_version)
-    asset_name, asset_url, asset_size = _select_platform_asset(data.get("assets") or [])
-    can_auto = bool(asset_url) and (IS_WINDOWS or IS_LINUX)
-
+    assets = data.get("assets") or []
+    asset_name, asset_url, asset_size = _select_platform_asset(assets)
+    sha_url = _find_sha256sums_url(assets)
     return UpdateInfo(
-        available=available,
+        available=parse_version(latest_ver) > parse_version(current_version),
         current_version=current_version,
         latest_version=latest_ver,
         release_url=html_url,
@@ -136,8 +279,228 @@ def check_latest_release(
         asset_name=asset_name,
         asset_url=asset_url,
         asset_size=asset_size,
-        can_auto_update=can_auto,
+        can_auto_update=bool(asset_url) and (IS_WINDOWS or IS_LINUX),
+        source_used=f"GitHub API ({mode_name})",
+        sha256_url=sha_url,
+        repo=repo,
     )
+
+
+def _check_via_github_web(
+    repo: str,
+    current_version: str,
+    timeout: float,
+    proxy_state: dict,
+) -> UpdateInfo:
+    headers = {"User-Agent": f"HAPilot/{current_version}"}
+    latest_ver = ""
+    tag = ""
+    notes = ""
+    mode_used = ""
+
+    # 1. Пробуем releases.atom (без API rate-limit)
+    try:
+        atom_url = f"https://github.com/{repo}/releases.atom"
+        atom_xml, _, mode_used = _read_text_with_modes(atom_url, headers, timeout, proxy_state)
+        root = ET.fromstring(atom_xml)
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        entry = root.find("a:entry", ns)
+        if entry is not None:
+            link_el = entry.find("a:link", ns)
+            href = link_el.attrib.get("href", "") if link_el is not None else ""
+            m_tag = re.search(r"/releases/tag/([^/?#]+)", href)
+            if m_tag:
+                tag = urllib.parse.unquote(m_tag.group(1))
+                latest_ver = tag.lstrip("vV")
+            content_el = entry.find("a:content", ns)
+            if content_el is not None and content_el.text:
+                notes = _strip_html(content_el.text)
+    except Exception:
+        pass
+
+    # 2. Резерв: редирект /releases/latest
+    if not latest_ver:
+        _, final_url, mode_used = _read_text_with_modes(
+            f"https://github.com/{repo}/releases/latest",
+            headers,
+            timeout,
+            proxy_state,
+        )
+        m_tag = re.search(r"/releases/tag/([^/?#]+)", final_url)
+        if not m_tag:
+            raise ValueError("не удалось определить тег релиза из github.com/releases/latest")
+        tag = urllib.parse.unquote(m_tag.group(1))
+        latest_ver = tag.lstrip("vV")
+
+    # 3. Получаем список ассетов через expanded_assets
+    assets: list[dict] = []
+    try:
+        exp_url = f"https://github.com/{repo}/releases/expanded_assets/{urllib.parse.quote(tag)}"
+        exp_html, _, _ = _read_text_with_modes(exp_url, headers, timeout, proxy_state)
+        for li in re.findall(r"<li\b.*?</li>", exp_html, flags=re.DOTALL | re.IGNORECASE):
+            m_href = re.search(r'href="([^"]+/releases/download/[^"]+)"', li)
+            if not m_href:
+                continue
+            rel_href = html.unescape(m_href.group(1))
+            full_url = urllib.parse.urljoin("https://github.com", rel_href)
+            fname = Path(urllib.parse.urlparse(full_url).path).name
+            assets.append({
+                "name": fname,
+                "browser_download_url": full_url,
+                "size": _parse_human_size(li),
+            })
+    except Exception:
+        pass
+
+    asset_name, asset_url, asset_size = _select_platform_asset(assets)
+    sha_url = _find_sha256sums_url(assets)
+
+    if not asset_url and (IS_WINDOWS or IS_LINUX):
+        asset_name, asset_url = _synthesize_expected_asset(repo, latest_ver)
+
+    return UpdateInfo(
+        available=parse_version(latest_ver) > parse_version(current_version),
+        current_version=current_version,
+        latest_version=latest_ver,
+        release_url=f"https://github.com/{repo}/releases/tag/{tag}",
+        release_notes=notes,
+        asset_name=asset_name,
+        asset_url=asset_url,
+        asset_size=asset_size,
+        can_auto_update=bool(asset_url) and (IS_WINDOWS or IS_LINUX),
+        source_used=f"GitHub Web ({mode_used})",
+        sha256_url=sha_url,
+        repo=repo,
+    )
+
+
+def _synthesize_expected_asset(repo: str, ver: str) -> tuple[str, str]:
+    if IS_WINDOWS:
+        name = f"HAPilot-Client-Setup-{ver}.exe"
+    elif IS_LINUX:
+        name = f"hapilot-client_{ver}_amd64.deb"
+    else:
+        return "", ""
+    return name, f"https://github.com/{repo}/releases/download/v{ver}/{name}"
+
+
+def _check_via_jsdelivr(
+    repo: str,
+    current_version: str,
+    timeout: float,
+    proxy_state: dict,
+) -> UpdateInfo:
+    headers = {"User-Agent": f"HAPilot/{current_version}"}
+    ver_url = f"https://cdn.jsdelivr.net/gh/{repo}@main/VERSION"
+    ver_txt, _, mode_used = _read_text_with_modes(ver_url, headers, timeout, proxy_state)
+    latest_ver = ver_txt.strip().lstrip("vV")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", latest_ver):
+        raise ValueError(f"некорректный VERSION из jsDelivr: {latest_ver!r}")
+
+    notes = ""
+    try:
+        cl_url = f"https://cdn.jsdelivr.net/gh/{repo}@v{latest_ver}/CHANGELOG.md"
+        cl_txt, _, _ = _read_text_with_modes(cl_url, headers, timeout, proxy_state)
+        notes = _parse_changelog_notes(cl_txt, latest_ver)
+    except Exception:
+        try:
+            cl_url = f"https://cdn.jsdelivr.net/gh/{repo}@main/CHANGELOG.md"
+            cl_txt, _, _ = _read_text_with_modes(cl_url, headers, timeout, proxy_state)
+            notes = _parse_changelog_notes(cl_txt, latest_ver)
+        except Exception:
+            pass
+
+    asset_name, asset_url = _synthesize_expected_asset(repo, latest_ver)
+    sha_url = f"https://github.com/{repo}/releases/download/v{latest_ver}/SHA256SUMS.txt"
+
+    return UpdateInfo(
+        available=parse_version(latest_ver) > parse_version(current_version),
+        current_version=current_version,
+        latest_version=latest_ver,
+        release_url=f"https://github.com/{repo}/releases/tag/v{latest_ver}",
+        release_notes=notes,
+        asset_name=asset_name,
+        asset_url=asset_url,
+        asset_size=0,
+        can_auto_update=bool(asset_url) and (IS_WINDOWS or IS_LINUX),
+        source_used=f"jsDelivr CDN ({mode_used})",
+        sha256_url=sha_url,
+        repo=repo,
+    )
+
+
+def check_latest_release(
+    repo: str,
+    current_version: str,
+    timeout: float = 8.0,
+) -> UpdateInfo:
+    """Запрашивает последний релиз с каскадным переключением маршрутов и обходом сбойного прокси."""
+    proxy_state = _inspect_proxy_state()
+    errors: list[str] = []
+
+    for label, fn in (
+        ("GitHub API", _check_via_github_api),
+        ("GitHub Web", _check_via_github_web),
+        ("jsDelivr CDN", _check_via_jsdelivr),
+    ):
+        try:
+            info = fn(repo, current_version, timeout, proxy_state)
+            log.debug("Проверка обновлений успешна через %s: v%s", info.source_used, info.latest_version)
+            return info
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404 and label == "GitHub API":
+                errors.append(f"{label}: релизы не найдены (HTTP 404)")
+            elif exc.code == 403 and label == "GitHub API":
+                errors.append(f"{label}: лимит API (HTTP 403)")
+            else:
+                errors.append(f"{label}: HTTP {exc.code}")
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+
+    proxy_hint = ""
+    if proxy_state["local_dead"]:
+        proxy_hint = (
+            f" Обнаружен неотвечающий системный прокси {', '.join(proxy_state['local_dead'])}."
+        )
+
+    return UpdateInfo(
+        available=False,
+        current_version=current_version,
+        error=f"Не удалось проверить обновления ({'; '.join(errors)}).{proxy_hint}",
+        repo=repo,
+    )
+
+
+def _fetch_expected_sha256(info: UpdateInfo, proxy_state: dict, timeout: float = 8.0) -> str:
+    if info.sha256:
+        return info.sha256
+    if not info.sha256_url or not info.asset_name:
+        return ""
+
+    candidates = [info.sha256_url] + [f"{m}{info.sha256_url}" for m in RELEASE_MIRROR_PREFIXES]
+    headers = {"User-Agent": f"HAPilot/{info.current_version}"}
+    for url in candidates:
+        try:
+            text, _, _ = _read_text_with_modes(url, headers, timeout, proxy_state)
+            for line in text.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and Path(parts[-1].lstrip("*")).name == info.asset_name:
+                    digest = parts[0].lower()
+                    if re.fullmatch(r"[0-9a-f]{64}", digest):
+                        return digest
+        except Exception:
+            continue
+    return ""
+
+
+def _validate_installer_magic(path: Path) -> None:
+    with path.open("rb") as f:
+        head = f.read(16)
+    low = path.name.lower()
+    if low.endswith(".exe") and not head.startswith(b"MZ"):
+        raise RuntimeError("Скачанный .exe повреждён или сервер вернул HTML вместо установщика.")
+    if low.endswith(".deb") and not head.startswith(b"!<arch>\n"):
+        raise RuntimeError("Скачанный .deb повреждён или сервер вернул HTML вместо пакета.")
 
 
 def _get_update_dir() -> Path:
@@ -155,9 +518,9 @@ def download_update(
     info: UpdateInfo,
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
-    timeout: float = 30.0,
+    timeout: float = 25.0,
 ) -> Path:
-    """Скачивает установщик во временный каталог с отчётом о прогрессе."""
+    """Скачивает установщик с перебором прямого/прокси маршрутов и зеркал, проверяя целостность."""
     if not info.asset_url or not info.asset_name:
         raise RuntimeError("В релизе отсутствует установочный файл для вашей ОС.")
 
@@ -166,51 +529,148 @@ def download_update(
     final_path = update_dir / safe_name
     part_path = update_dir / f"{safe_name}.part"
 
-    req = urllib.request.Request(
-        info.asset_url,
-        headers={
-            "Accept": "application/octet-stream",
-            "User-Agent": f"HAPilot/{info.current_version}",
-        },
-    )
+    proxy_state = _inspect_proxy_state()
+    expected_sha256 = _fetch_expected_sha256(info, proxy_state)
 
-    downloaded = 0
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            total = int(resp.headers.get("Content-Length") or info.asset_size or 0)
-            with open(part_path, "wb") as f:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise InterruptedError("Загрузка отменена пользователем.")
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb:
-                        progress_cb(downloaded, total)
-    except Exception:
-        part_path.unlink(missing_ok=True)
-        raise
+    candidate_urls = [info.asset_url] + [
+        f"{prefix}{info.asset_url}" for prefix in RELEASE_MIRROR_PREFIXES
+    ]
+    modes = _get_opener_modes(proxy_state)
+    headers = {
+        "Accept": "application/octet-stream",
+        "User-Agent": f"HAPilot/{info.current_version}",
+    }
 
-    if downloaded <= 0:
-        part_path.unlink(missing_ok=True)
-        raise RuntimeError("Скачан пустой файл обновления.")
-    if info.asset_size > 0 and downloaded != info.asset_size:
-        part_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Файл скачан не полностью ({downloaded} из {info.asset_size} байт)."
+    last_errors: list[str] = []
+    for url in candidate_urls:
+        for mode_name, opener in modes:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Загрузка отменена пользователем.")
+
+            downloaded = 0
+            hasher = hashlib.sha256()
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with opener.open(req, timeout=timeout) as resp:
+                    ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    if "text/html" in ctype:
+                        raise RuntimeError(f"сервер вернул HTML ({ctype})")
+                    total = int(resp.headers.get("Content-Length") or info.asset_size or 0)
+                    with open(part_path, "wb") as f:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("Загрузка отменена пользователем.")
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            hasher.update(chunk)
+                            downloaded += len(chunk)
+                            if progress_cb:
+                                progress_cb(downloaded, total)
+
+                if downloaded <= 0:
+                    raise RuntimeError("скачан пустой файл")
+                if info.asset_size > 0 and downloaded != info.asset_size:
+                    raise RuntimeError(f"неполный размер ({downloaded} из {info.asset_size} байт)")
+                _validate_installer_magic(part_path)
+                if expected_sha256:
+                    actual = hasher.hexdigest().lower()
+                    if actual != expected_sha256:
+                        raise RuntimeError(
+                            f"не совпал SHA-256 (ожидался {expected_sha256[:12]}..., получен {actual[:12]}...)"
+                        )
+
+                part_path.replace(final_path)
+                if IS_LINUX:
+                    try:
+                        os.chmod(final_path, 0o644)
+                    except OSError:
+                        pass
+                log.info("Файл обновления скачан (%s, %s): %s (%d байт)", url, mode_name, final_path, downloaded)
+                return final_path
+            except InterruptedError:
+                part_path.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                part_path.unlink(missing_ok=True)
+                host = urllib.parse.urlparse(url).netloc
+                last_errors.append(f"{host} [{mode_name}]: {exc}")
+
+    raise RuntimeError("Не удалось скачать обновление ни по одному из маршрутов: " + "; ".join(last_errors))
+
+
+def diagnose_update_connection(repo: str, current_version: str, timeout: float = 5.0) -> str:
+    """Выполняет подробную диагностику сети, прокси, DNS и всех маршрутов обновления GitHub."""
+    lines: list[str] = []
+    proxy_state = _inspect_proxy_state()
+
+    lines.append("=== 1. Системный прокси ===")
+    if IS_WINDOWS:
+        lines.append(f"Реестр ProxyEnable: {proxy_state['reg_enable']}, ProxyServer: {proxy_state['reg_server'] or '(пусто)'}")
+    lines.append(f"urllib.getproxies(): {proxy_state['proxies'] or '(нет)'}")
+    if proxy_state["local_dead"]:
+        lines.append(
+            f"[!] Локальный прокси не отвечает (причина WinError 10061): {', '.join(proxy_state['local_dead'])}"
         )
+    elif proxy_state["local_alive"]:
+        lines.append(f"[OK] Локальный прокси активен: {', '.join(proxy_state['local_alive'])}")
 
-    part_path.replace(final_path)
-    if IS_LINUX:
+    lines.append("\n=== 2. DNS-разрешение ===")
+    for host in (
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "cdn.jsdelivr.net",
+        "ghfast.top",
+        "gh-proxy.com",
+    ):
+        t0 = time.monotonic()
         try:
-            os.chmod(final_path, 0o644)
-        except OSError:
-            pass
+            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            ips = sorted({i[4][0] for i in infos})[:3]
+            ms = int((time.monotonic() - t0) * 1000)
+            lines.append(f"[OK] {host} -> {', '.join(ips)} ({ms} мс)")
+        except Exception as exc:
+            ms = int((time.monotonic() - t0) * 1000)
+            lines.append(f"[ERR] {host} ({ms} мс): {exc}")
 
-    log.info("Файл обновления скачан: %s (%d байт)", final_path, downloaded)
-    return final_path
+    lines.append("\n=== 3. Проверка маршрутов обновлений ===")
+    modes = _get_opener_modes(proxy_state)
+    probe_urls = [
+        ("GitHub API", f"https://api.github.com/repos/{repo}/releases/latest"),
+        ("GitHub Atom", f"https://github.com/{repo}/releases.atom"),
+        ("jsDelivr CDN", f"https://cdn.jsdelivr.net/gh/{repo}@main/VERSION"),
+        ("Mirror ghfast.top", f"https://ghfast.top/https://raw.githubusercontent.com/{repo}/main/VERSION"),
+        ("Mirror gh-proxy.com", f"https://gh-proxy.com/https://raw.githubusercontent.com/{repo}/main/VERSION"),
+    ]
+    for label, url in probe_urls:
+        for mode_name, opener in modes:
+            t0 = time.monotonic()
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": f"HAPilot/{current_version}"})
+                with opener.open(req, timeout=timeout) as resp:
+                    _ = resp.read(256)
+                    ms = int((time.monotonic() - t0) * 1000)
+                    lines.append(f"[OK] {label} [{mode_name}]: HTTP {resp.status} ({ms} мс)")
+            except urllib.error.HTTPError as exc:
+                ms = int((time.monotonic() - t0) * 1000)
+                lines.append(f"[WARN] {label} [{mode_name}]: HTTP {exc.code} ({ms} мс)")
+            except Exception as exc:
+                ms = int((time.monotonic() - t0) * 1000)
+                lines.append(f"[ERR] {label} [{mode_name}] ({ms} мс): {exc}")
+
+    lines.append("\n=== 4. Итог проверки релиза ===")
+    info = check_latest_release(repo, current_version, timeout=timeout)
+    if info.error:
+        lines.append(f"[ERR] {info.error}")
+    else:
+        lines.append(
+            f"[OK] Маршрут: {info.source_used} | Текущая: v{info.current_version} | Последняя: v{info.latest_version}"
+        )
+        lines.append(f"Файл для ОС: {info.asset_name or '(нет)'}")
+
+    return "\n".join(lines)
 
 
 def launch_installer_and_restart(

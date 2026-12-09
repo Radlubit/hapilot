@@ -580,6 +580,22 @@ class LinuxBackend(_BaseTelemetryMixin):
                 target = min(target, media["duration"])
             self.media_seek(target)
 
+    def get_media_diagnostics(self) -> str:
+        lines = ["=== Медиаплеер (Linux MPRIS / playerctl) ==="]
+        if not shutil.which("playerctl"):
+            lines.append("[ERR] Утилита playerctl не установлена.")
+            return "\n".join(lines)
+        rc, out, err = self._run_ex([
+            "playerctl", "-a", "metadata", "--format",
+            "{{playerName}}\t{{status}}\t{{title}}\t{{artist}}",
+        ])
+        if rc != 0 or not out:
+            lines.append(f"Активных MPRIS-сессий не обнаружено ({err or 'пусто'}).")
+        else:
+            for ln in out.splitlines():
+                lines.append(f"  - {ln}")
+        return "\n".join(lines)
+
     # --- Питание и блокировка ---
 
     def lock_screen(self) -> None:
@@ -1305,16 +1321,27 @@ class WindowsBackend(_BaseTelemetryMixin):
 
     @staticmethod
     def _select_session(mgr, status_enum):
-        sessions = list(mgr.get_sessions())
+        sessions = list(mgr.get_sessions() or [])
         if not sessions:
             return None
-        for s in sessions:
-            if s.get_playback_info().playback_status == status_enum.PLAYING:
-                return s
-        for s in sessions:
-            if s.get_playback_info().playback_status == status_enum.CHANGING:
-                return s
-        return mgr.get_current_session() or sessions[0]
+
+        def _status(sess):
+            try:
+                return sess.get_playback_info().playback_status
+            except Exception:
+                return None
+
+        for wanted in (status_enum.PLAYING, status_enum.CHANGING, status_enum.PAUSED):
+            for s in sessions:
+                if _status(s) == wanted:
+                    return s
+        try:
+            cur = mgr.get_current_session()
+            if cur is not None:
+                return cur
+        except Exception:
+            pass
+        return sessions[0]
 
     @staticmethod
     def _extract_timeline(target, info, st: str) -> tuple[float | None, float | None, float]:
@@ -1540,7 +1567,11 @@ class WindowsBackend(_BaseTelemetryMixin):
             return empty
 
         info = target.get_playback_info()
-        props = await target.try_get_media_properties_async()
+        props = None
+        try:
+            props = await target.try_get_media_properties_async()
+        except Exception as exc:
+            log.debug("Windows SMTC properties error: %s", exc)
         st_map = {
             Status.PLAYING: "playing",
             Status.CHANGING: "playing",
@@ -1556,17 +1587,18 @@ class WindowsBackend(_BaseTelemetryMixin):
             log.debug("Windows SMTC timeline error: %s", exc)
 
         app_name = target.source_app_user_model_id or ""
-        title = props.title or ""
-        artist = props.artist or ""
-        album = props.album_title or ""
+        title = (getattr(props, "title", None) or "") if props is not None else ""
+        artist = (getattr(props, "artist", None) or "") if props is not None else ""
+        album = (getattr(props, "album_title", None) or "") if props is not None else ""
         track_key = (app_name, title, artist, album)
 
         art_bytes, art_type, art_hash = None, "image/jpeg", ""
-        if fetch_artwork and st in ("playing", "paused") and any(track_key):
+        thumb = getattr(props, "thumbnail", None) if props is not None else None
+        if fetch_artwork and st in ("playing", "paused") and any(track_key) and thumb is not None:
             if track_key == self._art_cache_key and self._art_cache_data[0] is not None:
                 art_bytes, art_type, art_hash = self._art_cache_data
             else:
-                art_bytes, art_type, art_hash = await self._read_thumbnail(props.thumbnail)
+                art_bytes, art_type, art_hash = await self._read_thumbnail(thumb)
                 self._art_cache_key = track_key
                 self._art_cache_data = (art_bytes, art_type, art_hash)
 
@@ -1628,10 +1660,101 @@ class WindowsBackend(_BaseTelemetryMixin):
         ticks = int(round((start_sec + req_sec) * 10_000_000))
         await target.try_change_playback_position_async(ticks)
 
+    async def _cmd_smtc(self, action: str) -> tuple[bool, bool]:
+        """Пытается выполнить команду через WinRT SMTC. Возвращает (handled, allow_vk_fallback)."""
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+        )
+
+        mgr = await self._get_smtc_manager()
+        target = WindowsBackend._select_session(mgr, Status)
+        if target is None:
+            return False, True
+
+        try:
+            pb_status = target.get_playback_info().playback_status
+        except Exception:
+            pb_status = None
+
+        if action == "play" and pb_status == Status.PLAYING:
+            return True, False
+        if action == "pause" and pb_status == Status.PAUSED:
+            return True, False
+
+        coro_map = {
+            "play": target.try_play_async,
+            "pause": target.try_pause_async,
+            "play_pause": target.try_toggle_play_pause_async,
+            "stop": target.try_stop_async,
+            "next": target.try_skip_next_async,
+            "previous": target.try_skip_previous_async,
+        }
+        fn = coro_map.get(action)
+        if fn is None:
+            return False, True
+        try:
+            ok = bool(await fn())
+            return ok, (not ok)
+        except Exception as exc:
+            log.debug("Windows SMTC command error (%s): %s", action, exc)
+            return False, True
+
+    async def _diagnose_smtc(self) -> list[str]:
+        mgr = await self._get_smtc_manager()
+        sessions = list(mgr.get_sessions() or [])
+        if not sessions:
+            return [
+                "SMTC-сессии не обнаружены (0).",
+                "Если музыка/видео играют в браузере (Chrome/Яндекс/Edge), включите флаг #hardware-media-key-handling -> Enabled и перезапустите браузер.",
+                "Если играет отдельный плеер (например, AIMP/PotPlayer/VLC), убедитесь, что в нём включена интеграция с системным медиаплеером (SMTC / Windows Media Keys) и он не запущен от имени администратора.",
+            ]
+        out: list[str] = [f"Обнаружено SMTC-сессий: {len(sessions)}"]
+        for idx, s in enumerate(sessions, 1):
+            app_id = getattr(s, "source_app_user_model_id", "") or "(unknown)"
+            try:
+                st = s.get_playback_info().playback_status
+                st_name = getattr(st, "name", str(st))
+            except Exception as exc:
+                st_name = f"err:{exc}"
+            title = ""
+            try:
+                props = await s.try_get_media_properties_async()
+                if props is not None:
+                    title = f"{props.title or ''} — {props.artist or ''}".strip(" —")
+            except Exception:
+                pass
+            out.append(f"  {idx}. {app_id} | статус={st_name} | трек={title or '(нет метаданных)'}")
+        return out
+
+    def get_media_diagnostics(self) -> str:
+        lines = ["=== Медиаплеер (Windows SMTC и аудио) ==="]
+        try:
+            vol, muted = self.get_audio()
+            cur_out, all_outs = self.get_audio_outputs()
+            lines.append(f"Громкость: {int(round(vol * 100))}% (mute={muted})")
+            lines.append(f"Текущий аудиовыход: {cur_out or '(не определён)'} (всего: {len(all_outs)})")
+        except Exception as exc:
+            lines.append(f"[ERR] Аудиовыходы/громкость: {exc}")
+
+        try:
+            smtc_lines = self._run_winrt(self._diagnose_smtc(), timeout=4.0)
+            if smtc_lines is None:
+                lines.append("[ERR] WinRT SMTC не ответил за 4 сек.")
+            else:
+                lines.extend(smtc_lines)
+        except Exception as exc:
+            lines.append(f"[ERR] Ошибка диагностики SMTC: {exc}")
+        return "\n".join(lines)
+
     def get_media(self, fetch_artwork: bool = True) -> dict | None:
         return self._run_winrt(self._query_smtc(fetch_artwork=fetch_artwork), timeout=3.0)
 
     def media_cmd(self, action: str) -> None:
+        res = self._run_winrt(self._cmd_smtc(action), timeout=2.5)
+        if isinstance(res, tuple):
+            handled, allow_vk = res
+            if handled or not allow_vk:
+                return
         vk_map = {
             "play": 0xB3,
             "pause": 0xB3,

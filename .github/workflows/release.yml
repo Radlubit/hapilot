@@ -200,6 +200,12 @@ jobs:
                   f.write(f"found={'true' if notes else 'false'}\n")
           PY
 
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release_assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Publish Release (from CHANGELOG.md)
         if: steps.changelog.outputs.found == 'true'
         uses: softprops/action-gh-release@v2

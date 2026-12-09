@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -189,6 +190,7 @@ try:
     from updater import (
         UpdateInfo,
         check_latest_release,
+        diagnose_update_connection,
         download_update,
         launch_installer_and_restart,
     )
@@ -197,6 +199,7 @@ except ImportError:
     from hapilot_client.updater import (
         UpdateInfo,
         check_latest_release,
+        diagnose_update_connection,
         download_update,
         launch_installer_and_restart,
     )
@@ -795,6 +798,7 @@ class SettingsDialog(QDialog):
     sig_update_progress = Signal(object, object)
     sig_update_ready = Signal(str)
     sig_update_failed = Signal(str)
+    sig_diag_ready = Signal(str)
 
     def __init__(
         self,
@@ -821,6 +825,7 @@ class SettingsDialog(QDialog):
         self.sig_update_progress.connect(self._on_update_progress)
         self.sig_update_ready.connect(self._on_update_ready)
         self.sig_update_failed.connect(self._on_update_failed)
+        self.sig_diag_ready.connect(self._on_diag_ready)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -1089,6 +1094,10 @@ class SettingsDialog(QDialog):
         self.btn_check_update = QPushButton("Проверить обновления")
         self.btn_check_update.clicked.connect(self._check_updates_async)
 
+        self.btn_diag_update = QPushButton("Диагностика")
+        self.btn_diag_update.setToolTip("Проверить прокси, DNS, маршруты к GitHub и сессии медиаплеера")
+        self.btn_diag_update.clicked.connect(self._run_diagnostics_async)
+
         self.btn_install_update = QPushButton("Обновить")
         self.btn_install_update.setStyleSheet(
             "QPushButton { background-color: #0b8043; color: white; font-weight: bold; padding: 4px 12px; }"
@@ -1102,6 +1111,7 @@ class SettingsDialog(QDialog):
         self.btn_open_release.hide()
 
         upd_row.addWidget(self.btn_check_update)
+        upd_row.addWidget(self.btn_diag_update)
         upd_row.addWidget(self.btn_install_update)
         upd_row.addWidget(self.btn_open_release)
         upd_row.addStretch()
@@ -1175,6 +1185,7 @@ class SettingsDialog(QDialog):
             self.btn_open_release.hide()
             return
 
+        route_hint = f" · {info.source_used}" if info.source_used else ""
         if info.available:
             size_hint = ""
             if info.asset_size > 0:
@@ -1182,7 +1193,7 @@ class SettingsDialog(QDialog):
                 size_hint = f" ({size_mb:.1f} МБ)"
             self.lbl_update_status.setStyleSheet("color: #0b8043; font-weight: bold; font-size: 11px;")
             self.lbl_update_status.setText(
-                f"Доступна новая версия: v{info.latest_version} (у вас v{info.current_version}){size_hint}"
+                f"Доступна новая версия: v{info.latest_version} (у вас v{info.current_version}){size_hint}{route_hint}"
             )
             self.btn_open_release.show()
             if info.can_auto_update:
@@ -1193,9 +1204,64 @@ class SettingsDialog(QDialog):
                 self.btn_install_update.hide()
         else:
             self.lbl_update_status.setStyleSheet("color: #666; font-size: 11px;")
-            self.lbl_update_status.setText(f"Установлена актуальная версия (v{info.current_version}).")
+            self.lbl_update_status.setText(f"Установлена актуальная версия (v{info.current_version}){route_hint}.")
             self.btn_install_update.hide()
             self.btn_open_release.hide()
+
+    def _run_diagnostics_async(self) -> None:
+        self.btn_diag_update.setEnabled(False)
+        self.lbl_update_status.setStyleSheet("color: #666; font-size: 11px;")
+        self.lbl_update_status.setText("Выполняется диагностика обновлений и медиаплеера...")
+
+        perms = dict(self._base_cfg.get("permissions") or {})
+
+        def _worker() -> None:
+            parts: list[str] = [
+                f"HAPilot Client v{APP_VERSION} ({self._backend.os_name})",
+                "",
+                diagnose_update_connection(GITHUB_REPO, APP_VERSION),
+                "",
+            ]
+            if hasattr(self._backend, "get_media_diagnostics"):
+                parts.append(self._backend.get_media_diagnostics())
+            parts.append(
+                f"Разрешения медиа: state={perms.get('allow_media_state', True)}, "
+                f"control={perms.get('allow_media_control', True)}, "
+                f"artwork={perms.get('allow_artwork', True)}, "
+                f"outputs={perms.get('allow_audio_outputs', True)}"
+            )
+            try:
+                self.sig_diag_ready.emit("\n".join(parts))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="hapilot-diag", daemon=True).start()
+
+    def _on_diag_ready(self, report: str) -> None:
+        self.btn_diag_update.setEnabled(True)
+        self.lbl_update_status.setText("")
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Диагностика HAPilot Client")
+        dlg.resize(640, 480)
+        lay = QVBoxLayout(dlg)
+
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setPlainText(report)
+        lay.addWidget(txt)
+
+        row = QHBoxLayout()
+        btn_copy = QPushButton("Копировать отчёт")
+        btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(report))
+        btn_close = QPushButton("Закрыть")
+        btn_close.clicked.connect(dlg.accept)
+        row.addWidget(btn_copy)
+        row.addStretch()
+        row.addWidget(btn_close)
+        lay.addLayout(row)
+
+        dlg.exec()
 
     def _start_auto_update(self) -> None:
         info = self._update_info
